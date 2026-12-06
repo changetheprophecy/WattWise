@@ -1,13 +1,13 @@
 
 export const mockReadings = {
-  deviceId: 'wattwise-001',
-  voltage: 220.5,
-  current: 0.45,
-  power: 99.2,
-  energy: 2.84,
-  frequency: 50.0,
-  powerFactor: 0.98,
-  estimatedCost: 24.50,
+  deviceId: 'WattWise-ESP32-01',
+  voltage: 230.0,
+  current: 0.0435,
+  power: 10.0,
+  energy: 0.0001,
+  frequency: 60.0,
+  powerFactor: 0.99,
+  estimatedCost: 0.00,
   isConnected: true,
 };
 

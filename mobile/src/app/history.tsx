@@ -11,8 +11,13 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { StatusBar } from 'expo-status-bar';
 
-import { formatTimestamp, getReadingHistory } from '@/services/api';
-import { analyticsData, historyRecords as mockHistoryRecords } from '@/services/mockData';
+import {
+  formatCost,
+  formatEnergy,
+  formatTimestamp,
+  getReadingHistory,
+  TARIFF_RATE,
+} from '@/services/api';
 import { Reading } from '@/services/types';
 import { useFloatingTabBarClearance } from '@/components/floating-tab-bar';
 import { Typography } from '@/constants/typography';
@@ -38,15 +43,12 @@ const periods: { label: string; value: Period }[] = [
   { label: 'Monthly', value: 'monthly' },
 ];
 
-const TARIFF_RATE = 8.63; // ৳ per kWh
-
 export default function HistoryScreen() {
   const [period, setPeriod] = useState<Period>('weekly');
   const [readings, setReadings] = useState<Reading[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
   const [refreshing, setRefreshing] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
-  const [demoMode, setDemoMode] = useState<boolean>(false);
 
   const fetchHistory = useCallback(async () => {
     const result = await getReadingHistory({ limit: 50 });
@@ -76,30 +78,31 @@ export default function HistoryScreen() {
     setRefreshing(false);
   }, [fetchHistory]);
 
-  // Demo analytics fallback or baseline trend
-  const baseData = analyticsData[period];
+  const hasRealData = readings.length > 0;
+  // Cumulative energy from latest reading (last element since array is in chronological order)
+  const latestReading = hasRealData ? readings[readings.length - 1] : null;
+  const latestEnergy = latestReading?.energy || 0;
+  const realPeakPower = hasRealData ? Math.max(...readings.map((r) => Number(r.power) || 0)) : 0;
+  const realAvgPower = hasRealData
+    ? readings.reduce((acc, r) => acc + (Number(r.power) || 0), 0) / readings.length
+    : 0;
 
-  // Prepare real aggregates when real database readings exist
-  const hasRealData = !demoMode && readings.length > 0;
-  const realTotalEnergy = readings.reduce((acc, r) => acc + (r.energy || 0), 0);
-  const realCost = realTotalEnergy * TARIFF_RATE;
-  const realPeakPower = readings.length > 0 ? Math.max(...readings.map((r) => r.power || 0)) : 0;
-  const realAvgPower =
-    readings.length > 0
-      ? readings.reduce((acc, r) => acc + (r.power || 0), 0) / readings.length
-      : 0;
-
-  const displayTotal = hasRealData ? realTotalEnergy.toFixed(2) : baseData.total.toFixed(2);
-  const displayCost = hasRealData ? realCost.toFixed(2) : baseData.cost.toFixed(2);
-  const displayPeak = hasRealData ? `${realPeakPower.toFixed(1)} W` : `${baseData.peak.toFixed(2)} kWh`;
-  const displayAvg = hasRealData ? `${realAvgPower.toFixed(1)} W` : `${baseData.average.toFixed(2)} kWh`;
-
-  const maxValue = Math.max(...baseData.chart.map((item) => item.value));
+  // Chart items from the 7 most recent readings in chronological order
+  const chartItems = readings.slice(-7).map((r, i) => {
+    const timeLabel = r.timestamp
+      ? new Date(r.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+      : `#${i + 1}`;
+    return {
+      label: timeLabel,
+      value: Number(r.power) || 0,
+    };
+  });
+  const maxChartValue = chartItems.length > 0 ? Math.max(...chartItems.map((c) => c.value), 1) : 1;
 
   const periodDescription = {
-    daily: 'Hourly consumption today',
-    weekly: 'Daily consumption this week',
-    monthly: 'Weekly consumption this month',
+    daily: 'Readings recorded today',
+    weekly: 'Readings over the past 7 days',
+    monthly: 'Readings over the past 30 days',
   };
 
   const bottomClearance = useFloatingTabBarClearance();
@@ -124,22 +127,16 @@ export default function HistoryScreen() {
         <View style={styles.header}>
           <View>
             <Text style={styles.brand}>History & Analytics</Text>
-            <Text style={styles.subtitle}>
-              {demoMode
-                ? "Demonstration mode"
-                : "MongoDB Atlas energy records"}
-            </Text>
+            <Text style={styles.subtitle}>MongoDB Atlas energy telemetry</Text>
           </View>
 
           <View style={styles.headerBadge}>
-            <Text style={styles.headerBadgeText}>
-              {demoMode ? "DEMO" : "TEST DATA"}
-            </Text>
+            <Text style={styles.headerBadgeText}>ATLAS LIVE</Text>
           </View>
         </View>
 
         {/* Error notification banner if API fails */}
-        {error && !demoMode && (
+        {error && (
           <View style={styles.errorBanner}>
             <View style={styles.errorTextCol}>
               <Text style={styles.errorTitle}>Cannot load history records</Text>
@@ -149,31 +146,7 @@ export default function HistoryScreen() {
               <Pressable onPress={fetchHistory} style={styles.retryButton}>
                 <Text style={styles.retryButtonText}>Retry</Text>
               </Pressable>
-              <Pressable
-                onPress={() => setDemoMode(true)}
-                style={styles.demoButton}
-              >
-                <Text style={styles.demoButtonText}>Demo Mode</Text>
-              </Pressable>
             </View>
-          </View>
-        )}
-
-        {/* Demo banner */}
-        {demoMode && (
-          <View style={styles.demoBanner}>
-            <Text style={styles.demoBannerText}>
-              Displaying local demonstration history.
-            </Text>
-            <Pressable
-              onPress={() => {
-                setDemoMode(false);
-                fetchHistory();
-              }}
-              style={styles.exitDemoButton}
-            >
-              <Text style={styles.exitDemoButtonText}>Exit Demo</Text>
-            </Pressable>
           </View>
         )}
 
@@ -206,16 +179,16 @@ export default function HistoryScreen() {
 
         {/* Main consumption card */}
         <View style={styles.mainCard}>
-          <Text style={styles.mainLabel}>TOTAL ENERGY CONSUMPTION</Text>
+          <Text style={styles.mainLabel}>CUMULATIVE ENERGY CONSUMPTION</Text>
 
           <View style={styles.mainValueRow}>
-            <Text style={styles.mainValue}>{displayTotal}</Text>
+            <Text style={styles.mainValue}>{formatEnergy(latestEnergy)}</Text>
             <Text style={styles.mainUnit}>kWh</Text>
           </View>
 
           <Text style={styles.mainDescription}>
             {hasRealData
-              ? "Accumulated test database consumption"
+              ? 'Recorded telemetry from 10W AC bulb simulator'
               : periodDescription[period]}
           </Text>
 
@@ -223,8 +196,8 @@ export default function HistoryScreen() {
 
           <View style={styles.costRow}>
             <View>
-              <Text style={styles.costLabel}>Estimated electricity cost</Text>
-              <Text style={styles.costValue}>৳{displayCost}</Text>
+              <Text style={styles.costLabel}>Estimated electricity cost (৳{TARIFF_RATE}/kWh)</Text>
+              <Text style={styles.costValue}>{formatCost(latestEnergy)}</Text>
             </View>
 
             <View style={styles.costIcon}>
@@ -233,42 +206,51 @@ export default function HistoryScreen() {
           </View>
         </View>
 
-        {/* Chart card (Preserving visual trend chart for future time-series data) */}
+        {/* Chart card */}
         <View style={styles.chartCard}>
           <View style={styles.chartHeader}>
             <View>
-              <Text style={styles.sectionTitle}>Consumption trend</Text>
+              <Text style={styles.sectionTitle}>Power demand profile</Text>
               <Text style={styles.chartSubtitle}>
-                {periodDescription[period]} (Sample profile)
+                {hasRealData ? 'Recent power readings (W)' : 'No readings to graph'}
               </Text>
             </View>
-            <Text style={styles.chartUnit}>kWh</Text>
+            <Text style={styles.chartUnit}>W</Text>
           </View>
 
-          <View style={styles.chart}>
-            {baseData.chart.map((item) => {
-              const height = Math.max((item.value / maxValue) * 125, 5);
-              const isHighest = item.value === maxValue;
+          {chartItems.length > 0 ? (
+            <View style={styles.chart}>
+              {chartItems.map((item, idx) => {
+                const height = Math.max((item.value / maxChartValue) * 125, 6);
+                const isHighest = item.value === maxChartValue;
 
-              return (
-                <View key={item.label} style={styles.barColumn}>
-                  <Text style={styles.barValue}>{item.value.toFixed(1)}</Text>
+                return (
+                  <View key={idx} style={styles.barColumn}>
+                    <Text style={styles.barValue}>{item.value.toFixed(1)}</Text>
 
-                  <View style={styles.barTrack}>
-                    <View
-                      style={[
-                        styles.bar,
-                        { height },
-                        isHighest && styles.highestBar,
-                      ]}
-                    />
+                    <View style={styles.barTrack}>
+                      <View
+                        style={[
+                          styles.bar,
+                          { height },
+                          isHighest && styles.highestBar,
+                        ]}
+                      />
+                    </View>
+
+                    <Text style={styles.barLabel}>{item.label}</Text>
                   </View>
-
-                  <Text style={styles.barLabel}>{item.label}</Text>
-                </View>
-              );
-            })}
-          </View>
+                );
+              })}
+            </View>
+          ) : (
+            <View style={styles.emptyContainer}>
+              <Text style={styles.emptyTitle}>No chart data available</Text>
+              <Text style={styles.emptyText}>
+                Historical power readings will automatically appear here once data is received.
+              </Text>
+            </View>
+          )}
         </View>
 
         {/* Statistics */}
@@ -278,18 +260,22 @@ export default function HistoryScreen() {
           <View style={styles.insightCard}>
             <Text style={styles.insightIcon}>◷</Text>
             <Text style={styles.insightLabel}>Average load</Text>
-            <Text style={styles.insightValue}>{displayAvg}</Text>
+            <Text style={styles.insightValue}>
+              {hasRealData ? `${realAvgPower.toFixed(1)} W` : '—'}
+            </Text>
             <Text style={styles.insightHint}>
-              {hasRealData ? "Recorded readings" : "Sample interval"}
+              {hasRealData ? `${readings.length} recorded readings` : 'Awaiting data'}
             </Text>
           </View>
 
           <View style={styles.insightCard}>
             <Text style={styles.insightIcon}>↗</Text>
             <Text style={styles.insightLabel}>Peak demand</Text>
-            <Text style={styles.insightValue}>{displayPeak}</Text>
+            <Text style={styles.insightValue}>
+              {hasRealData ? `${realPeakPower.toFixed(1)} W` : '—'}
+            </Text>
             <Text style={styles.insightHint}>
-              {hasRealData ? "Highest test peak" : "Highest sample"}
+              {hasRealData ? 'Highest recorded peak' : 'Awaiting data'}
             </Text>
           </View>
         </View>
@@ -299,63 +285,34 @@ export default function HistoryScreen() {
           <View>
             <Text style={styles.sectionTitle}>Historical records</Text>
             <Text style={styles.sectionSubtitle}>
-              {demoMode
-                ? "Mock energy records"
-                : "Retrieved from MongoDB Atlas"}
+              Retrieved from MongoDB Atlas
             </Text>
           </View>
 
           <Text style={styles.recordCount}>
-            {demoMode
-              ? `${mockHistoryRecords.length} records (Demo)`
-              : `${readings.length} records (Atlas)`}
+            {readings.length} records (Atlas)
           </Text>
         </View>
 
         <View style={styles.recordsCard}>
-          {loading && !hasRealData && !demoMode ? (
+          {loading && !hasRealData ? (
             <View style={styles.loadingContainer}>
               <ActivityIndicator color={C.green} size="small" />
               <Text style={styles.loadingText}>Loading historical records...</Text>
             </View>
-          ) : demoMode ? (
-            // Demo mode records
-            mockHistoryRecords.map((record, index) => (
-              <View
-                key={record.id}
-                style={[
-                  styles.recordRow,
-                  index === mockHistoryRecords.length - 1 && styles.lastRecord,
-                ]}
-              >
-                <View style={styles.recordIcon}>
-                  <Text style={styles.recordIconText}>ϟ</Text>
-                </View>
-
-                <View style={styles.recordDetails}>
-                  <Text style={styles.recordDate}>{record.date}</Text>
-                  <Text style={styles.recordTime}>{record.time}</Text>
-                </View>
-
-                <View style={styles.recordNumbers}>
-                  <Text style={styles.recordEnergy}>{record.energy}</Text>
-                  <Text style={styles.recordCost}>{record.cost}</Text>
-                </View>
-              </View>
-            ))
           ) : readings.length === 0 ? (
             <View style={styles.emptyContainer}>
               <Text style={styles.emptyTitle}>No records in database</Text>
               <Text style={styles.emptyText}>
-                No sensor readings have been saved to Atlas yet. Use POST /api/readings or test scripts to save data.
+                No sensor readings have been saved to Atlas yet. Simulator readings will appear here every 5 seconds.
               </Text>
             </View>
           ) : (
             // Real MongoDB Atlas historical records (shown in chronological order)
             readings.map((readingItem, index) => {
               const { date, time } = formatTimestamp(readingItem.timestamp);
-              const costCalc = `৳${((readingItem.energy || 0) * TARIFF_RATE).toFixed(2)}`;
-              const energyFormatted = `${(readingItem.energy || 0).toFixed(3)} kWh`;
+              const costCalc = formatCost(readingItem.energy || 0);
+              const energyFormatted = `${formatEnergy(readingItem.energy || 0)} kWh`;
 
               return (
                 <View
@@ -392,9 +349,7 @@ export default function HistoryScreen() {
         <View style={styles.infoCard}>
           <Text style={styles.infoTitle}>About historical data</Text>
           <Text style={styles.infoText}>
-            Readings listed above are verified BSON documents from your
-            MongoDB Atlas collection. Hardware PZEM sensor calibration and
-            actual ESP32 telemetry will be connected in the next phase.
+            Readings listed above are verified BSON documents from your MongoDB Atlas database collection, streamed by the 10W AC bulb simulator.
           </Text>
         </View>
 
@@ -480,48 +435,6 @@ const styles = StyleSheet.create({
     ...Typography.body.bold,
     color: '#FFFFFF',
     fontSize: 11,
-  },
-  demoButton: {
-    backgroundColor: '#FFFFFF',
-    borderWidth: 1,
-    borderColor: '#D9DED8',
-    paddingHorizontal: 12,
-    paddingVertical: 6,
-    borderRadius: 8,
-  },
-  demoButtonText: {
-    ...Typography.body.semiBold,
-    color: C.text,
-    fontSize: 11,
-  },
-  demoBanner: {
-    backgroundColor: '#FFF3CD',
-    borderColor: '#FFEEBA',
-    borderWidth: 1,
-    borderRadius: 12,
-    paddingHorizontal: 14,
-    paddingVertical: 10,
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    marginBottom: 18,
-  },
-  demoBannerText: {
-    ...Typography.body.semiBold,
-    color: '#856404',
-    fontSize: 11,
-    flex: 1,
-  },
-  exitDemoButton: {
-    backgroundColor: '#856404',
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-    borderRadius: 6,
-  },
-  exitDemoButtonText: {
-    ...Typography.body.bold,
-    color: '#FFFFFF',
-    fontSize: 10,
   },
   periodSelector: {
     flexDirection: 'row',

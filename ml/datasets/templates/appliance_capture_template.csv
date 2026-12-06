@@ -1,0 +1,1 @@
+timestamp,deviceId,sampleId,voltage,current,power,energy,powerFactor,frequency,bulb_state,diffuser_state,fan_state,fan_speed,session_id,experiment_id,notes

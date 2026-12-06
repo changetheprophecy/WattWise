@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Pressable,
@@ -10,11 +10,18 @@ import {
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { StatusBar } from "expo-status-bar";
-import { useRouter } from "expo-router";
+import { useFocusEffect, useRouter } from "expo-router";
 
-import { getLatestReading } from "@/services/api";
-import { mockReadings, recentActivity, weeklyUsage } from "@/services/mockData";
-import { Reading } from "@/services/types";
+import {
+  formatCost,
+  formatEnergy,
+  formatTimestamp,
+  getLatestReading,
+  getReadingHistory,
+  isReadingStale,
+  TARIFF_RATE,
+} from "@/services/api";
+import { DailyUsageItem, Reading } from "@/services/types";
 import { useFloatingTabBarClearance } from "@/components/floating-tab-bar";
 import { Typography } from "@/constants/typography";
 import { useProfile } from "@/contexts/profile-context";
@@ -32,59 +39,146 @@ const C = {
   red: "#D9534F",
 };
 
+/**
+ * Builds the last 7 calendar days ending today from aggregated backend history data.
+ */
+function buildLast7Days(aggregated: any[] = []): { items: DailyUsageItem[]; maxUsage: number; hasData: boolean } {
+  const dayNames = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+  const items: DailyUsageItem[] = [];
+  const now = new Date();
+
+  const aggMap = new Map<string, number>();
+  for (const agg of aggregated) {
+    if (agg.timeKey) {
+      const dateKey = String(agg.timeKey).substring(0, 10);
+      aggMap.set(dateKey, Number(agg.energyKWh) || 0);
+    }
+  }
+
+  let totalFound = 0;
+  for (let i = 6; i >= 0; i--) {
+    const d = new Date(now);
+    d.setDate(now.getDate() - i);
+    const dateKey = d.toISOString().substring(0, 10);
+    const day = dayNames[d.getDay()];
+    const energy = aggMap.get(dateKey) || 0;
+    if (energy > 0) totalFound += energy;
+
+    items.push({
+      day,
+      dateKey,
+      energy,
+      count: 0,
+    });
+  }
+
+  const maxUsage = Math.max(...items.map((i) => i.energy), 0);
+  return {
+    items,
+    maxUsage: maxUsage > 0 ? maxUsage : 1,
+    hasData: totalFound > 0,
+  };
+}
+
 export default function HomeScreen() {
   const router = useRouter();
   const { displayName, initials } = useProfile();
+
   const [reading, setReading] = useState<Reading | null>(null);
+  const [recentHistory, setRecentHistory] = useState<Reading[]>([]);
+  const [dailyUsage, setDailyUsage] = useState<DailyUsageItem[]>([]);
+  const [maxUsage, setMaxUsage] = useState<number>(1);
+  const [hasWeeklyData, setHasWeeklyData] = useState<boolean>(false);
+
   const [loading, setLoading] = useState<boolean>(true);
   const [refreshing, setRefreshing] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [isEmpty, setIsEmpty] = useState<boolean>(false);
-  const [demoMode, setDemoMode] = useState<boolean>(false);
 
-  const fetchReading = useCallback(async () => {
-    const result = await getLatestReading();
-    if (result.error) {
-      setError(result.error);
-      setIsEmpty(false);
-    } else if (result.isEmpty) {
-      setReading(null);
-      setIsEmpty(true);
-      setError(null);
-    } else {
-      setReading(result.data);
-      setError(null);
-      setIsEmpty(false);
+  // Prevent overlapping concurrent API calls
+  const isFetchingRef = useRef<boolean>(false);
+  const readingRef = useRef<Reading | null>(null);
+  readingRef.current = reading;
+
+  const fetchDashboardData = useCallback(async () => {
+    if (isFetchingRef.current) return;
+    isFetchingRef.current = true;
+
+    try {
+      const [latestRes, historyRes] = await Promise.all([
+        getLatestReading(),
+        getReadingHistory({ limit: 30, aggregate: "daily" }),
+      ]);
+
+      // 1. Process latest sensor reading
+      if (latestRes.error) {
+        setError(latestRes.error);
+        setIsEmpty(false);
+      } else if (latestRes.isEmpty) {
+        setReading(null);
+        setIsEmpty(true);
+        setError(null);
+      } else {
+        setReading(latestRes.data);
+        setError(null);
+        setIsEmpty(false);
+      }
+
+      // 2. Process historical readings & weekly consumption
+      if (!historyRes.error && historyRes.data) {
+        // Reverse so the newest readings appear at the top of recent activity
+        const recentReadings = [...historyRes.data].reverse().slice(0, 5);
+        setRecentHistory(recentReadings);
+
+        const { items, maxUsage: maxVal, hasData } = buildLast7Days(historyRes.aggregated || []);
+        setDailyUsage(items);
+        setMaxUsage(maxVal);
+        setHasWeeklyData(hasData);
+      }
+    } catch (err: any) {
+      setError(err?.message || "Failed to communicate with backend");
+    } finally {
+      isFetchingRef.current = false;
     }
   }, []);
 
-  useEffect(() => {
-    let isMounted = true;
-    (async () => {
-      setLoading(true);
-      await fetchReading();
-      if (isMounted) setLoading(false);
-    })();
-    return () => {
-      isMounted = false;
-    };
-  }, [fetchReading]);
+  // Strict 5-second polling cadence while the dashboard screen is active
+  useFocusEffect(
+    useCallback(() => {
+      let isMounted = true;
+
+      (async () => {
+        if (!readingRef.current) {
+          setLoading(true);
+        }
+        await fetchDashboardData();
+        if (isMounted) setLoading(false);
+      })();
+
+      const intervalId = setInterval(() => {
+        fetchDashboardData();
+      }, 5000);
+
+      return () => {
+        isMounted = false;
+        clearInterval(intervalId);
+      };
+    }, [fetchDashboardData])
+  );
 
   const onRefresh = useCallback(async () => {
     setRefreshing(true);
-    await fetchReading();
+    await fetchDashboardData();
     setRefreshing(false);
-  }, [fetchReading]);
+  }, [fetchDashboardData]);
 
-  const maxUsage = Math.max(...weeklyUsage.map((item) => item.energy));
-
-  // Determine active data source
-  const activeReading = demoMode ? mockReadings : reading;
-  const isOnline = !demoMode && !error && (reading !== null || isEmpty);
+  // Evaluate live connection & staleness
+  const isStale = isReadingStale(reading?.timestamp);
+  const isOnline = !error && reading !== null && !isStale;
   const bottomClearance = useFloatingTabBarClearance();
 
   return (
-    <SafeAreaView style={styles.safeArea} edges={['top', 'left', 'right']}>
+    <SafeAreaView style={styles.safeArea} edges={["top", "left", "right"]}>
       <StatusBar style="dark" />
 
       <ScrollView
@@ -109,11 +203,8 @@ export default function HomeScreen() {
           </View>
 
           <Pressable
-            onPress={() => router.push('/profile')}
-            style={({ pressed }) => [
-              styles.profile,
-              pressed && { opacity: 0.7 },
-            ]}
+            onPress={() => router.push("/profile")}
+            style={({ pressed }) => [styles.profile, pressed && { opacity: 0.7 }]}
             accessibilityRole="button"
             accessibilityLabel={`View Profile for ${displayName}`}
           >
@@ -121,118 +212,177 @@ export default function HomeScreen() {
           </Pressable>
         </View>
 
-        {/* Connection status (Distinguishing backend vs physical hardware) */}
+        {/* Real-time Connection Status Indicator */}
         <View style={styles.connectionRow}>
           <View style={styles.connectionLeft}>
             <View
               style={[
                 styles.onlineDot,
-                demoMode
-                  ? styles.dotDemo
+                loading && !reading
+                  ? styles.dotLoading
                   : error
                   ? styles.dotOffline
+                  : isEmpty
+                  ? styles.dotEmpty
+                  : isStale
+                  ? styles.dotStale
                   : styles.dotOnline,
               ]}
             />
             <Text style={styles.connectionText}>
-              {demoMode
-                ? "Demo Mode (Mock Data)"
+              {loading && !reading
+                ? "Connecting to Backend..."
                 : error
                 ? "Backend Offline"
                 : isEmpty
-                ? "Backend Online · No Readings"
-                : "Backend Online · Test Data"}
+                ? "Online · Awaiting Readings"
+                : isStale
+                ? "Online · Telemetry Idle"
+                : "Online · Live Telemetry"}
             </Text>
           </View>
           <Text style={styles.deviceId}>
-            {demoMode
-              ? mockReadings.deviceId
-              : activeReading?.deviceId || "Sensor pending"}
+            {error
+              ? "Disconnected"
+              : isEmpty
+              ? "WattWise-ESP32-01"
+              : reading?.deviceId || "WattWise-ESP32-01"}
           </Text>
         </View>
 
-        {/* Error notification banner if API fails */}
-        {error && !demoMode && (
+        {/* Error notification banner if backend is unreachable */}
+        {error && (
           <View style={styles.errorBanner}>
             <View style={styles.errorTextCol}>
               <Text style={styles.errorTitle}>Cannot connect to backend</Text>
-              <Text style={styles.errorDescription}>{error}</Text>
+              <Text style={styles.errorDescription}>
+                {error}. Verify backend is running on http://192.168.10.94:5000.
+              </Text>
             </View>
             <View style={styles.errorActions}>
-              <Pressable
-                onPress={fetchReading}
-                style={styles.retryButton}
-              >
-                <Text style={styles.retryButtonText}>Retry</Text>
-              </Pressable>
-              <Pressable
-                onPress={() => setDemoMode(true)}
-                style={styles.demoButton}
-              >
-                <Text style={styles.demoButtonText}>Demo Mode</Text>
+              <Pressable onPress={fetchDashboardData} style={styles.retryButton}>
+                <Text style={styles.retryButtonText}>Retry Connection</Text>
               </Pressable>
             </View>
           </View>
         )}
 
-        {/* Demo mode active banner */}
-        {demoMode && (
-          <View style={styles.demoBanner}>
-            <Text style={styles.demoBannerText}>
-              Currently displaying local mock data.
+        {/* Empty state banner when backend connected but MongoDB has 0 readings */}
+        {isEmpty && !loading && (
+          <View style={styles.emptyBanner}>
+            <Text style={styles.emptyTitle}>No sensor readings yet</Text>
+            <Text style={styles.emptyDescription}>
+              Connected to backend. The continuous telemetry service generates 10W AC appliance readings every 5 seconds.
             </Text>
-            <Pressable
-              onPress={() => {
-                setDemoMode(false);
-                fetchReading();
-              }}
-              style={styles.exitDemoButton}
-            >
-              <Text style={styles.exitDemoButtonText}>Exit Demo</Text>
-            </Pressable>
+            <View style={styles.emptyActions}>
+              <Pressable onPress={fetchDashboardData} style={styles.retryButton}>
+                <Text style={styles.retryButtonText}>Refresh</Text>
+              </Pressable>
+            </View>
           </View>
         )}
 
-        {/* Main power card */}
+        {/* Main 10W Appliance Power Card */}
         <View style={styles.powerCard}>
           <View style={styles.cardTop}>
             <Text style={styles.powerLabel}>CURRENT POWER</Text>
-            <View style={styles.liveBadge}>
+            <View
+              style={[
+                styles.liveBadge,
+                error
+                  ? { backgroundColor: "#4A2222" }
+                  : isEmpty
+                  ? { backgroundColor: "#283E38" }
+                  : isStale || (loading && !reading)
+                  ? { backgroundColor: "#4A3B22" }
+                  : {},
+              ]}
+            >
               <View
                 style={[
                   styles.liveDot,
-                  demoMode ? { backgroundColor: C.orange } : {},
+                  error
+                    ? { backgroundColor: C.red }
+                    : isEmpty
+                    ? { backgroundColor: "#A0B0A8" }
+                    : isStale || (loading && !reading)
+                    ? { backgroundColor: C.orange }
+                    : {},
                 ]}
               />
               <Text
                 style={[
                   styles.liveText,
-                  demoMode ? { color: C.orange } : {},
+                  error
+                    ? { color: C.red }
+                    : isEmpty
+                    ? { color: "#A0B0A8" }
+                    : isStale || (loading && !reading)
+                    ? { color: C.orange }
+                    : {},
                 ]}
               >
-                {demoMode ? "DEMO" : "TEST DATA"}
+                {loading && !reading
+                  ? "CONNECTING"
+                  : error
+                  ? "OFFLINE"
+                  : isEmpty
+                  ? "WAITING"
+                  : isStale
+                  ? "STALE"
+                  : "LIVE"}
               </Text>
             </View>
           </View>
 
-          {loading && !activeReading ? (
+          {loading && !reading ? (
             <View style={styles.loadingContainer}>
               <ActivityIndicator color={C.lime} size="large" />
-              <Text style={styles.loadingText}>Loading latest reading...</Text>
+              <Text style={styles.loadingText}>Fetching live telemetry from backend...</Text>
             </View>
+          ) : isEmpty || !reading ? (
+            <>
+              <View style={styles.powerValueRow}>
+                <Text style={styles.powerValue}>--</Text>
+                <Text style={styles.powerUnit}>W</Text>
+              </View>
+
+              <Text style={styles.powerDescription}>
+                10W AC Appliance · Awaiting telemetry
+              </Text>
+
+              <View style={styles.powerDivider} />
+
+              <View style={styles.powerFooter}>
+                <View>
+                  <Text style={styles.footerLabel}>Voltage</Text>
+                  <Text style={styles.footerValue}>-- V</Text>
+                </View>
+                <View>
+                  <Text style={styles.footerLabel}>Current</Text>
+                  <Text style={styles.footerValue}>-- A</Text>
+                </View>
+                <View>
+                  <Text style={styles.footerLabel}>Power factor</Text>
+                  <Text style={styles.footerValue}>--</Text>
+                </View>
+                <View>
+                  <Text style={styles.footerLabel}>Frequency</Text>
+                  <Text style={styles.footerValue}>-- Hz</Text>
+                </View>
+              </View>
+            </>
           ) : (
             <>
               <View style={styles.powerValueRow}>
                 <Text style={styles.powerValue}>
-                  {(activeReading?.power ?? 0).toFixed(1)}
+                  {Number(reading.power || 0).toFixed(1)}
                 </Text>
                 <Text style={styles.powerUnit}>W</Text>
               </View>
 
               <Text style={styles.powerDescription}>
-                {demoMode
-                  ? "Demonstration power reading"
-                  : "Database test reading (PZEM sensor integration pending)"}
+                10W AC Appliance · Active power consumption
               </Text>
 
               <View style={styles.powerDivider} />
@@ -241,19 +391,25 @@ export default function HomeScreen() {
                 <View>
                   <Text style={styles.footerLabel}>Voltage</Text>
                   <Text style={styles.footerValue}>
-                    {activeReading?.voltage ?? 0} V
+                    {(reading.voltage ?? 230).toFixed(1)} V
                   </Text>
                 </View>
                 <View>
                   <Text style={styles.footerLabel}>Current</Text>
                   <Text style={styles.footerValue}>
-                    {(activeReading?.current ?? 0).toFixed(2)} A
+                    {(reading.current ?? 0.0435).toFixed(4)} A
                   </Text>
                 </View>
                 <View>
                   <Text style={styles.footerLabel}>Power factor</Text>
                   <Text style={styles.footerValue}>
-                    {(activeReading?.powerFactor ?? 0).toFixed(2)}
+                    {(reading.powerFactor ?? 0.99).toFixed(2)}
+                  </Text>
+                </View>
+                <View>
+                  <Text style={styles.footerLabel}>Frequency</Text>
+                  <Text style={styles.footerValue}>
+                    {(reading.frequency ?? 60.0).toFixed(1)} Hz
                   </Text>
                 </View>
               </View>
@@ -274,11 +430,11 @@ export default function HomeScreen() {
             </View>
             <Text style={styles.summaryLabel}>Energy used</Text>
             <Text style={styles.summaryValue}>
-              {(activeReading?.energy ?? 0).toFixed(2)}
+              {reading ? formatEnergy(reading.energy) : "--"}
               <Text style={styles.summaryUnit}> kWh</Text>
             </Text>
             <Text style={styles.summaryHint}>
-              {demoMode ? "Sample calculation" : "Accumulated test energy"}
+              {reading ? "Cumulative appliance energy" : "No telemetry recorded"}
             </Text>
           </View>
 
@@ -288,80 +444,111 @@ export default function HomeScreen() {
             </View>
             <Text style={styles.summaryLabel}>Estimated cost</Text>
             <Text style={styles.summaryValue}>
-              {((activeReading?.energy ?? 0) * 8.63).toFixed(2)}
+              {reading ? formatCost(reading.energy) : "--"}
               <Text style={styles.summaryUnit}> ৳</Text>
             </Text>
-            <Text style={styles.summaryHint}>At ৳8.63 / kWh</Text>
+            <Text style={styles.summaryHint}>At ৳{TARIFF_RATE} / kWh</Text>
           </View>
         </View>
 
-        {/* Weekly chart (Visual trend demonstration) */}
+        {/* Weekly chart (Based strictly on actual backend daily aggregation) */}
         <View style={styles.chartCard}>
           <View style={styles.chartHeader}>
             <View>
               <Text style={styles.sectionTitle}>Energy consumption</Text>
-              <Text style={styles.chartSubtitle}>Your last 7 days (Sample trend)</Text>
+              <Text style={styles.chartSubtitle}>Last 7 days (Daily kWh)</Text>
             </View>
             <Text style={styles.chartUnit}>kWh</Text>
           </View>
 
-          <View style={styles.chart}>
-            {weeklyUsage.map((item, index) => {
-              const height = (item.energy / maxUsage) * 112;
-              const isToday = index === weeklyUsage.length - 1;
+          {hasWeeklyData ? (
+            <View style={styles.chart}>
+              {dailyUsage.map((item, index) => {
+                const isToday = index === dailyUsage.length - 1;
+                const height = maxUsage > 0 ? (item.energy / maxUsage) * 112 : 0;
+                const displayVal =
+                  item.energy > 0
+                    ? item.energy < 0.01
+                      ? item.energy.toFixed(3)
+                      : item.energy.toFixed(2)
+                    : "0";
 
-              return (
-                <View key={item.day} style={styles.barColumn}>
-                  <Text style={styles.barValue}>{item.energy.toFixed(1)}</Text>
-                  <View style={styles.barTrack}>
-                    <View
-                      style={[
-                        styles.bar,
-                        { height },
-                        isToday && styles.activeBar,
-                      ]}
-                    />
+                return (
+                  <View key={item.dateKey} style={styles.barColumn}>
+                    <Text style={styles.barValue}>{displayVal}</Text>
+                    <View style={styles.barTrack}>
+                      <View
+                        style={[
+                          styles.bar,
+                          { height: Math.max(height, item.energy > 0 ? 8 : 0) },
+                          isToday && styles.activeBar,
+                        ]}
+                      />
+                    </View>
+                    <Text style={[styles.barDay, isToday && styles.activeDay]}>
+                      {item.day}
+                    </Text>
                   </View>
-                  <Text style={[styles.barDay, isToday && styles.activeDay]}>
-                    {item.day}
-                  </Text>
-                </View>
-              );
-            })}
-          </View>
+                );
+              })}
+            </View>
+          ) : (
+            <View style={styles.chartEmptyContainer}>
+              <Text style={styles.chartEmptyText}>Awaiting weekly consumption data</Text>
+              <Text style={styles.chartEmptySubtext}>
+                Daily usage columns will appear here as your 10W bulb records continuous readings.
+              </Text>
+            </View>
+          )}
         </View>
 
-        {/* Recent activity */}
+        {/* Recent activity (Derived strictly from actual recent MongoDB records) */}
         <View style={styles.activityHeader}>
           <Text style={styles.sectionTitle}>Recent activity</Text>
           <Text style={styles.activityCount}>
-            {!demoMode && reading?.timestamp
-              ? "Last updated " +
-                new Date(reading.timestamp).toLocaleTimeString([], {
-                  hour: "2-digit",
-                  minute: "2-digit",
-                })
+            {reading?.timestamp
+              ? "Last updated " + formatTimestamp(reading.timestamp).time
               : "Status"}
           </Text>
         </View>
 
         <View style={styles.activityCard}>
-          {recentActivity.map((item, index) => (
-            <View key={item.id} style={styles.activityRow}>
+          {recentHistory.length > 0 ? (
+            recentHistory.map((item) => (
+              <View key={item._id || item.timestamp} style={styles.activityRow}>
+                <View style={styles.activityIcon}>
+                  <Text style={styles.activityIconText}>ϟ</Text>
+                </View>
+
+                <View style={styles.activityDetails}>
+                  <Text style={styles.activityTitle}>
+                    {item.deviceId || "WattWise-ESP32-01"}
+                  </Text>
+                  <Text style={styles.activityTime}>
+                    {formatTimestamp(item.timestamp).date}, {formatTimestamp(item.timestamp).time}
+                  </Text>
+                </View>
+
+                <View style={styles.activityValueContainer}>
+                  <Text style={styles.activityValue}>{Number(item.power || 0).toFixed(1)} W</Text>
+                  <Text style={styles.activitySubValue}>
+                    {Number(item.voltage || 230).toFixed(0)}V · {Number(item.current || 0.0435).toFixed(3)}A
+                  </Text>
+                </View>
+              </View>
+            ))
+          ) : (
+            <View style={styles.activityRow}>
               <View style={styles.activityIcon}>
-                <Text style={styles.activityIconText}>
-                  {index === 0 ? "●" : index === 1 ? "ϟ" : "↗"}
-                </Text>
+                <Text style={styles.activityIconText}>○</Text>
               </View>
-
               <View style={styles.activityDetails}>
-                <Text style={styles.activityTitle}>{item.title}</Text>
-                <Text style={styles.activityTime}>{item.time}</Text>
+                <Text style={styles.activityTitle}>No recent activity yet</Text>
+                <Text style={styles.activityTime}>Awaiting ESP32 transmission</Text>
               </View>
-
-              <Text style={styles.activityValue}>{item.value}</Text>
+              <Text style={styles.activityValue}>-- W</Text>
             </View>
-          ))}
+          )}
         </View>
 
         <Text style={styles.bottomNote}>
@@ -438,8 +625,14 @@ const styles = StyleSheet.create({
   dotOffline: {
     backgroundColor: C.red,
   },
-  dotDemo: {
+  dotStale: {
     backgroundColor: C.orange,
+  },
+  dotLoading: {
+    backgroundColor: "#E9A34B",
+  },
+  dotEmpty: {
+    backgroundColor: "#7A8F9E",
   },
   connectionText: {
     ...Typography.body.semiBold,
@@ -477,6 +670,30 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     gap: 10,
   },
+  emptyBanner: {
+    backgroundColor: "#F0F4F8",
+    borderWidth: 1,
+    borderColor: "#D2DEE8",
+    borderRadius: 14,
+    padding: 14,
+    marginBottom: 18,
+  },
+  emptyTitle: {
+    ...Typography.heading.bold,
+    color: "#2C4A6F",
+    fontSize: 13,
+    marginBottom: 3,
+  },
+  emptyDescription: {
+    ...Typography.body.regular,
+    color: "#4A627E",
+    fontSize: 11,
+    marginBottom: 10,
+  },
+  emptyActions: {
+    flexDirection: "row",
+    gap: 10,
+  },
   retryButton: {
     backgroundColor: C.green,
     paddingHorizontal: 12,
@@ -487,48 +704,6 @@ const styles = StyleSheet.create({
     ...Typography.body.bold,
     color: "#FFFFFF",
     fontSize: 11,
-  },
-  demoButton: {
-    backgroundColor: "#FFFFFF",
-    borderWidth: 1,
-    borderColor: "#D9DED8",
-    paddingHorizontal: 12,
-    paddingVertical: 6,
-    borderRadius: 8,
-  },
-  demoButtonText: {
-    ...Typography.body.semiBold,
-    color: C.text,
-    fontSize: 11,
-  },
-  demoBanner: {
-    backgroundColor: "#FFF3CD",
-    borderColor: "#FFEEBA",
-    borderWidth: 1,
-    borderRadius: 12,
-    paddingHorizontal: 14,
-    paddingVertical: 10,
-    flexDirection: "row",
-    justifyContent: "space-between",
-    alignItems: "center",
-    marginBottom: 18,
-  },
-  demoBannerText: {
-    ...Typography.body.semiBold,
-    color: "#856404",
-    fontSize: 11,
-    flex: 1,
-  },
-  exitDemoButton: {
-    backgroundColor: "#856404",
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-    borderRadius: 6,
-  },
-  exitDemoButtonText: {
-    ...Typography.body.bold,
-    color: "#FFFFFF",
-    fontSize: 10,
   },
   powerCard: {
     backgroundColor: C.green,
@@ -681,7 +856,7 @@ const styles = StyleSheet.create({
   },
   summaryValue: {
     ...Typography.number.bold,
-    fontSize: 22,
+    fontSize: 20,
     color: C.green,
     letterSpacing: -0.5,
   },
@@ -734,7 +909,7 @@ const styles = StyleSheet.create({
   },
   barValue: {
     ...Typography.number.semiBold,
-    fontSize: 9,
+    fontSize: 8,
     color: C.muted,
     marginBottom: 6,
   },
@@ -763,6 +938,26 @@ const styles = StyleSheet.create({
   activeDay: {
     ...Typography.body.bold,
     color: C.green,
+  },
+  chartEmptyContainer: {
+    height: 120,
+    justifyContent: "center",
+    alignItems: "center",
+    paddingHorizontal: 16,
+  },
+  chartEmptyText: {
+    ...Typography.heading.bold,
+    fontSize: 13,
+    color: C.green,
+    marginBottom: 6,
+    textAlign: "center",
+  },
+  chartEmptySubtext: {
+    ...Typography.body.regular,
+    fontSize: 11,
+    color: C.muted,
+    textAlign: "center",
+    lineHeight: 16,
   },
   activityHeader: {
     flexDirection: "row",
@@ -815,10 +1010,19 @@ const styles = StyleSheet.create({
     fontSize: 11,
     color: C.muted,
   },
+  activityValueContainer: {
+    alignItems: "flex-end",
+  },
   activityValue: {
     ...Typography.number.bold,
     fontSize: 12,
     color: C.green,
+  },
+  activitySubValue: {
+    ...Typography.body.regular,
+    fontSize: 10,
+    color: C.muted,
+    marginTop: 2,
   },
   bottomNote: {
     ...Typography.body.regular,
@@ -828,3 +1032,4 @@ const styles = StyleSheet.create({
     marginTop: 6,
   },
 });
+

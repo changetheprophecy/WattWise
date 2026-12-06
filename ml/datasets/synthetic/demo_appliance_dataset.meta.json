@@ -1,0 +1,41 @@
+{
+  "is_synthetic": true,
+  "warning": "SYNTHETIC DEMO DATA ONLY. NOT REAL HARDWARE MEASUREMENTS.",
+  "config": {
+    "n_sessions": 12,
+    "samples_per_combination": 30,
+    "noise_level": 0.035,
+    "random_seed": 42,
+    "nominal_voltage_v": 230.0,
+    "nominal_frequency_hz": 50.0,
+    "bulb_nominal_w": 10.0,
+    "diffuser_nominal_w": 12.0,
+    "fan_nominal_w": 40.0
+  },
+  "illustrative_profiles": {
+    "bulb": {
+      "name": "bulb",
+      "nominal_power_w": 10.0,
+      "nominal_pf": 0.9,
+      "session_power_spread": 0.1,
+      "session_pf_spread": 0.03
+    },
+    "diffuser": {
+      "name": "diffuser",
+      "nominal_power_w": 12.0,
+      "nominal_pf": 0.76,
+      "session_power_spread": 0.14,
+      "session_pf_spread": 0.05
+    },
+    "fan": {
+      "name": "fan",
+      "nominal_power_w": 40.0,
+      "nominal_pf": 0.82,
+      "session_power_spread": 0.15,
+      "session_pf_spread": 0.04
+    }
+  },
+  "row_count": 2880,
+  "session_count": 12,
+  "combinations_present": 8
+}

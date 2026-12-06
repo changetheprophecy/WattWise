@@ -1,5 +1,6 @@
 const { MongoClient } = require('mongodb');
-require('dotenv').config();
+const path = require('path');
+require('dotenv').config({ path: path.resolve(__dirname, '../../.env') });
 
 let client = null;
 let db = null;
@@ -8,6 +9,46 @@ let usersCollection = null;
 let sessionsCollection = null;
 let verificationTokensCollection = null;
 let readingsCollection = null;
+
+let reconnectTimer = null;
+
+/**
+ * Resilient MongoClient options for MongoDB Atlas.
+ * Configured with fail-fast server selection to prevent 30s request stalls when replica set members are unreachable.
+ */
+const MONGO_CLIENT_OPTIONS = {
+  serverSelectionTimeoutMS: 5000,
+  connectTimeoutMS: 10000,
+  socketTimeoutMS: 45000,
+  maxPoolSize: 50,
+};
+
+/**
+ * Checks whether the MongoDB client and database collections are currently connected and ready.
+ */
+function isDatabaseConnected() {
+  return Boolean(client && db && readingsCollection);
+}
+
+/**
+ * Schedules a background reconnection attempt with exponential backoff.
+ */
+function scheduleReconnect(retryIntervalMs = 10000) {
+  if (reconnectTimer || isDatabaseConnected()) return;
+  reconnectTimer = setTimeout(async () => {
+    reconnectTimer = null;
+    try {
+      console.log('[DB] Attempting background reconnection to MongoDB Atlas...');
+      await initDatabase();
+    } catch (err) {
+      console.warn('[DB] Background reconnection attempt failed:', err.message);
+      scheduleReconnect(Math.min(retryIntervalMs * 1.5, 60000));
+    }
+  }, retryIntervalMs);
+  if (reconnectTimer.unref) {
+    reconnectTimer.unref();
+  }
+}
 
 /**
  * Initializes MongoDB connection and sets up required collections and indexes.
@@ -19,20 +60,43 @@ async function initDatabase(customUri) {
   }
 
   if (!client) {
-    client = new MongoClient(uri);
-    await client.connect();
-    db = client.db();
+    let newClient = null;
+    try {
+      newClient = new MongoClient(uri, MONGO_CLIENT_OPTIONS);
+      await newClient.connect();
+      client = newClient;
+      db = client.db();
 
-    // Bind collection references
-    usersCollection = db.collection('users');
-    sessionsCollection = db.collection('sessions');
-    verificationTokensCollection = db.collection('verification_tokens');
-    readingsCollection = db.collection('readings');
+      // Bind collection references
+      usersCollection = db.collection('users');
+      sessionsCollection = db.collection('sessions');
+      verificationTokensCollection = db.collection('verification_tokens');
+      readingsCollection = db.collection('readings');
 
-    // Create required indexes
-    await setupIndexes();
+      // Setup connection topology listeners for auto-recovery
+      client.on('close', () => {
+        console.warn('[DB] MongoDB client connection closed.');
+        scheduleReconnect();
+      });
 
-    console.log('MongoDB Atlas connected & indexes verified successfully');
+      // Create required indexes
+      await setupIndexes();
+
+      console.log('MongoDB Atlas connected & indexes verified successfully');
+    } catch (err) {
+      if (newClient) {
+        try {
+          await newClient.close();
+        } catch (_) {}
+      }
+      client = null;
+      db = null;
+      usersCollection = null;
+      sessionsCollection = null;
+      verificationTokensCollection = null;
+      readingsCollection = null;
+      throw err;
+    }
   }
 
   return {
@@ -137,6 +201,8 @@ module.exports = {
   initDatabase,
   getClient,
   getDb,
+  isDatabaseConnected,
+  scheduleReconnect,
   getUsersCollection,
   getSessionsCollection,
   getVerificationTokensCollection,

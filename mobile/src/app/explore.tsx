@@ -1,4 +1,4 @@
-import { useCallback, useState } from 'react';
+import { useCallback, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Pressable,
@@ -12,8 +12,7 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { StatusBar } from 'expo-status-bar';
 import { useFocusEffect } from 'expo-router';
 
-import { getLatestReading } from '@/services/api';
-import { mockReadings } from '@/services/mockData';
+import { formatEnergy, getLatestReading, isReadingStale } from '@/services/api';
 import { Reading } from '@/services/types';
 import { useFloatingTabBarClearance } from '@/components/floating-tab-bar';
 import { Typography } from '@/constants/typography';
@@ -39,37 +38,43 @@ export default function LiveScreen() {
   const [refreshing, setRefreshing] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [isEmpty, setIsEmpty] = useState<boolean>(false);
-  const [demoMode, setDemoMode] = useState<boolean>(false);
   const [liveBars, setLiveBars] = useState<number[]>(INITIAL_SAMPLES);
+  const isFetchingRef = useRef<boolean>(false);
 
   const fetchReading = useCallback(async () => {
-    const result = await getLatestReading();
-    if (result.error) {
-      setError(result.error);
-    } else if (result.isEmpty) {
-      setReading(null);
-      setIsEmpty(true);
-      setError(null);
-    } else {
-      setReading(result.data);
-      setError(null);
-      setIsEmpty(false);
+    if (isFetchingRef.current) return;
+    isFetchingRef.current = true;
+    try {
+      const result = await getLatestReading();
+      if (result.error) {
+        setError(result.error);
+      } else if (result.isEmpty || !result.data) {
+        setReading(null);
+        setIsEmpty(true);
+        setError(null);
+      } else {
+        setReading(result.data);
+        setError(null);
+        setIsEmpty(false);
 
-      // Append actual power height to graph history without simulated randomization
-      if (result.data) {
-        const normalizedHeight = Math.min(
-          Math.max(Math.round((result.data.power / 250) * 90), 18),
-          95
-        );
-        setLiveBars((prev) => {
-          const updated = [...prev.slice(-14), normalizedHeight];
-          return updated;
-        });
+        // Append actual power height to graph history without simulated randomization
+        if (result.data) {
+          const normalizedHeight = Math.min(
+            Math.max(Math.round(((result.data.power || 0) / 25) * 80), 18),
+            95
+          );
+          setLiveBars((prev) => {
+            const updated = [...prev.slice(-14), normalizedHeight];
+            return updated;
+          });
+        }
       }
+    } finally {
+      isFetchingRef.current = false;
     }
   }, []);
 
-  // Configurable periodic polling (every 4s) strictly when the screen is focused
+  // Periodic polling (every 5s) strictly when the screen is focused
   useFocusEffect(
     useCallback(() => {
       let isMounted = true;
@@ -81,16 +86,14 @@ export default function LiveScreen() {
       })();
 
       const intervalId = setInterval(() => {
-        if (!demoMode) {
-          fetchReading();
-        }
-      }, 4000);
+        fetchReading();
+      }, 5000);
 
       return () => {
         isMounted = false;
         clearInterval(intervalId);
       };
-    }, [demoMode, fetchReading])
+    }, [fetchReading])
   );
 
   const onRefresh = useCallback(async () => {
@@ -99,7 +102,24 @@ export default function LiveScreen() {
     setRefreshing(false);
   }, [fetchReading]);
 
-  const activeReading = demoMode ? mockReadings : reading;
+  const stale = isReadingStale(reading?.timestamp, 30000);
+
+  const connectionStatus = (() => {
+    if (loading && !reading && !error) {
+      return { label: 'Connecting...', color: '#C49A2C', bg: '#FFF8E6' };
+    }
+    if (error) {
+      return { label: 'Backend Offline', color: '#D9534F', bg: '#FDECEA' };
+    }
+    if (isEmpty || !reading) {
+      return { label: 'Awaiting Readings', color: '#C49A2C', bg: '#FFF8E6' };
+    }
+    if (stale) {
+      return { label: 'Sensor Inactive', color: '#E9A34B', bg: '#FEF4E8' };
+    }
+    return { label: 'Live Telemetry', color: '#2E7D32', bg: '#E7F0E9' };
+  })();
+
   const bottomClearance = useFloatingTabBarClearance();
 
   return (
@@ -122,33 +142,19 @@ export default function LiveScreen() {
         <View style={styles.header}>
           <View>
             <Text style={styles.brand}>Live Monitoring</Text>
-            <Text style={styles.subtitle}>
-              {demoMode
-                ? "Demonstration mode"
-                : "Continuous backend polling"}
-            </Text>
+            <Text style={styles.subtitle}>Continuous backend telemetry (5s)</Text>
           </View>
 
-          <View style={styles.liveBadge}>
-            <View
-              style={[
-                styles.liveDot,
-                demoMode ? { backgroundColor: C.orange } : {},
-              ]}
-            />
-            <Text
-              style={[
-                styles.liveText,
-                demoMode ? { color: C.orange } : {},
-              ]}
-            >
-              {demoMode ? "DEMO" : "LIVE · TEST"}
+          <View style={[styles.liveBadge, { backgroundColor: connectionStatus.bg }]}>
+            <View style={[styles.liveDot, { backgroundColor: connectionStatus.color }]} />
+            <Text style={[styles.liveText, { color: connectionStatus.color }]}>
+              {connectionStatus.label.toUpperCase()}
             </Text>
           </View>
         </View>
 
         {/* Offline / Error notice */}
-        {error && !demoMode && (
+        {error && (
           <View style={styles.errorBanner}>
             <View style={styles.errorTextCol}>
               <Text style={styles.errorTitle}>Live Stream Unavailable</Text>
@@ -158,72 +164,26 @@ export default function LiveScreen() {
               <Pressable onPress={fetchReading} style={styles.retryButton}>
                 <Text style={styles.retryButtonText}>Retry</Text>
               </Pressable>
-              <Pressable
-                onPress={() => setDemoMode(true)}
-                style={styles.demoButton}
-              >
-                <Text style={styles.demoButtonText}>Demo Mode</Text>
-              </Pressable>
             </View>
           </View>
         )}
 
-        {/* Demo Mode Notice */}
-        {demoMode && (
-          <View style={styles.demoBanner}>
-            <Text style={styles.demoBannerText}>
-              Displaying local mock parameters.
-            </Text>
-            <Pressable
-              onPress={() => {
-                setDemoMode(false);
-                fetchReading();
-              }}
-              style={styles.exitDemoButton}
-            >
-              <Text style={styles.exitDemoButtonText}>Exit Demo</Text>
-            </Pressable>
-          </View>
-        )}
-
-        {/* Device status (Distinguishing backend vs physical hardware) */}
+        {/* Device status */}
         <View style={styles.deviceCard}>
           <View style={styles.deviceIcon}>
             <Text style={styles.deviceIconText}>⚡</Text>
           </View>
 
           <View style={styles.deviceInfo}>
-            <Text style={styles.deviceName}>
-              {demoMode ? "Demo Sensor" : "Atlas Test Stream"}
-            </Text>
+            <Text style={styles.deviceName}>10W AC Bulb · Single-point</Text>
             <Text style={styles.deviceId}>
-              {demoMode
-                ? mockReadings.deviceId
-                : activeReading?.deviceId || "No active device"}
+              {reading?.deviceId || 'WattWise-ESP32-01'}
             </Text>
           </View>
 
-          <View
-            style={[
-              styles.connectedBadge,
-              error && !demoMode ? styles.badgeOffline : styles.badgeConnected,
-            ]}
-          >
-            <Text
-              style={[
-                styles.connectedText,
-                error && !demoMode
-                  ? styles.textOffline
-                  : styles.textConnected,
-              ]}
-            >
-              {demoMode
-                ? "Demo Mode"
-                : error
-                ? "Backend Offline"
-                : isEmpty
-                ? "Empty DB"
-                : "Backend Online"}
+          <View style={[styles.connectedBadge, { backgroundColor: connectionStatus.bg }]}>
+            <Text style={[styles.connectedText, { color: connectionStatus.color }]}>
+              {connectionStatus.label}
             </Text>
           </View>
         </View>
@@ -232,7 +192,7 @@ export default function LiveScreen() {
         <View style={styles.mainCard}>
           <Text style={styles.mainLabel}>INSTANTANEOUS POWER</Text>
 
-          {loading && !activeReading ? (
+          {loading && !reading ? (
             <View style={styles.loadingContainer}>
               <ActivityIndicator color={C.green} size="large" />
               <Text style={styles.loadingText}>Fetching live parameters...</Text>
@@ -241,15 +201,13 @@ export default function LiveScreen() {
             <>
               <View style={styles.mainValueRow}>
                 <Text style={styles.mainValue}>
-                  {(activeReading?.power ?? 0).toFixed(1)}
+                  {(reading?.power ?? 0).toFixed(1)}
                 </Text>
                 <Text style={styles.mainUnit}>W</Text>
               </View>
 
               <Text style={styles.mainDescription}>
-                {demoMode
-                  ? "Demonstration power consumption"
-                  : "Latest database reading (PZEM sensor pending)"}
+                10W AC Appliance · Real-time telemetry
               </Text>
 
               <View style={styles.mainDivider} />
@@ -258,14 +216,14 @@ export default function LiveScreen() {
                 <View>
                   <Text style={styles.energyLabel}>Accumulated energy</Text>
                   <Text style={styles.energyValue}>
-                    {(activeReading?.energy ?? 0).toFixed(2)} kWh
+                    {formatEnergy(reading?.energy ?? 0)} kWh
                   </Text>
                 </View>
 
                 <View style={styles.energyRight}>
-                  <Text style={styles.energyLabel}>Line frequency</Text>
+                  <Text style={styles.energyLabel}>Power factor</Text>
                   <Text style={styles.energyValue}>
-                    {(activeReading?.frequency ?? 50.0).toFixed(1)} Hz
+                    {(reading?.powerFactor ?? 0).toFixed(2)}
                   </Text>
                 </View>
               </View>
@@ -276,7 +234,7 @@ export default function LiveScreen() {
         {/* Electrical parameters */}
         <Text style={styles.sectionTitle}>Electrical parameters</Text>
         <Text style={styles.sectionSubtitle}>
-          Measurements from MongoDB test database
+          Real-time measurements from ESP32 simulator via MongoDB Atlas
         </Text>
 
         <View style={styles.metricsGrid}>
@@ -284,7 +242,7 @@ export default function LiveScreen() {
             <Text style={styles.metricSymbol}>V</Text>
             <Text style={styles.metricLabel}>Voltage</Text>
             <Text style={styles.metricValue}>
-              {activeReading?.voltage ?? 0}
+              {(reading?.voltage ?? 0).toFixed(1)}
               <Text style={styles.metricUnit}> V</Text>
             </Text>
             <Text style={styles.metricHint}>Supply voltage</Text>
@@ -294,7 +252,7 @@ export default function LiveScreen() {
             <Text style={styles.metricSymbol}>A</Text>
             <Text style={styles.metricLabel}>Current</Text>
             <Text style={styles.metricValue}>
-              {(activeReading?.current ?? 0).toFixed(2)}
+              {(reading?.current ?? 0).toFixed(3)}
               <Text style={styles.metricUnit}> A</Text>
             </Text>
             <Text style={styles.metricHint}>Load current</Text>
@@ -304,7 +262,7 @@ export default function LiveScreen() {
             <Text style={styles.metricSymbol}>W</Text>
             <Text style={styles.metricLabel}>Active power</Text>
             <Text style={styles.metricValue}>
-              {(activeReading?.power ?? 0).toFixed(1)}
+              {(reading?.power ?? 0).toFixed(1)}
               <Text style={styles.metricUnit}> W</Text>
             </Text>
             <Text style={styles.metricHint}>Real power</Text>
@@ -314,7 +272,7 @@ export default function LiveScreen() {
             <Text style={styles.metricSymbol}>PF</Text>
             <Text style={styles.metricLabel}>Power factor</Text>
             <Text style={styles.metricValue}>
-              {(activeReading?.powerFactor ?? 0).toFixed(2)}
+              {(reading?.powerFactor ?? 0).toFixed(2)}
             </Text>
             <Text style={styles.metricHint}>Power efficiency</Text>
           </View>
@@ -348,25 +306,23 @@ export default function LiveScreen() {
           <View style={styles.graphLabels}>
             <Text style={styles.graphLabel}>Earlier</Text>
             <Text style={styles.graphLabel}>
-              {!demoMode && reading?.timestamp
-                ? "Sample: " +
+              {reading?.timestamp
+                ? 'Sample: ' +
                   new Date(reading.timestamp).toLocaleTimeString([], {
-                    hour: "2-digit",
-                    minute: "2-digit",
-                    second: "2-digit",
+                    hour: '2-digit',
+                    minute: '2-digit',
+                    second: '2-digit',
                   })
-                : "Latest sample"}
+                : 'Latest sample'}
             </Text>
           </View>
         </View>
 
         {/* Footer info card */}
         <View style={styles.infoCard}>
-          <Text style={styles.infoTitle}>Test Status Notice</Text>
+          <Text style={styles.infoTitle}>System Status</Text>
           <Text style={styles.infoText}>
-            These measurements represent test documents stored in MongoDB
-            Atlas. Physical ESP32 and PZEM sensor hardware integration is
-            currently pending.
+            Readings are continuously received from the ESP32 telemetry simulator, stored in MongoDB Atlas, and streamed via Node.js on port 5000.
           </Text>
         </View>
 
@@ -460,48 +416,6 @@ const styles = StyleSheet.create({
     ...Typography.body.bold,
     color: '#FFFFFF',
     fontSize: 11,
-  },
-  demoButton: {
-    backgroundColor: '#FFFFFF',
-    borderWidth: 1,
-    borderColor: '#D9DED8',
-    paddingHorizontal: 12,
-    paddingVertical: 6,
-    borderRadius: 8,
-  },
-  demoButtonText: {
-    ...Typography.body.semiBold,
-    color: C.text,
-    fontSize: 11,
-  },
-  demoBanner: {
-    backgroundColor: '#FFF3CD',
-    borderColor: '#FFEEBA',
-    borderWidth: 1,
-    borderRadius: 12,
-    paddingHorizontal: 14,
-    paddingVertical: 10,
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    marginBottom: 18,
-  },
-  demoBannerText: {
-    ...Typography.body.semiBold,
-    color: '#856404',
-    fontSize: 11,
-    flex: 1,
-  },
-  exitDemoButton: {
-    backgroundColor: '#856404',
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-    borderRadius: 6,
-  },
-  exitDemoButtonText: {
-    ...Typography.body.bold,
-    color: '#FFFFFF',
-    fontSize: 10,
   },
   deviceCard: {
     backgroundColor: C.surface,
